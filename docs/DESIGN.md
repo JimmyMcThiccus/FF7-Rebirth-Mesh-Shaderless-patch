@@ -102,6 +102,68 @@ same: **neither v5 change helps.** The compute pass is not limited by the bytes 
 instructions it writes; it is the game's own mesh shader math and loads (and the barrier drain in front of
 it). Further converter-side write tweaks are not worth pursuing.
 
+## Wave-size repair (unreleased): shaders declared for a 32-wide wave on wave64-only hardware
+
+GPUs that lack mesh shaders are usually also older than the wave32 era. AMD GCN -- Vega (RX Vega 56/64)
+and everything before it -- reports `D3D12_FEATURE_D3D12_OPTIONS1.WaveLaneCountMin = 64` and cannot run a
+shader whose DXIL entry point declares a 32-wide wave. The driver refuses the pipeline at creation:
+
+```
+ID3D12Device::CreateComputeShader: Shader wants wave lane count of 32 but minimum wave lane count for
+device is 64. To check for support, check device caps via the CheckFeatureSupport() API
+```
+
+`E_INVALIDARG` comes back from `CreatePipelineState`, UE gets a null PSO, and the game dies while loading.
+On an RX Vega 56 this is the first blocking failure after the mesh emulation itself starts working: five
+`ExecuteIndirect(DispatchMesh)` draws are emulated successfully and then the game's own
+`InjectCompoundLightCS` is refused. Logged as
+`game pipeline creation failed 80070057 (stream): cs=36359e776f88439b3898d19851d8b931(flags 0)` -- and
+`flags 0` is why the existing `--lower16` path does not catch it: the shader needs no special feature, it
+declares a launch shape the device cannot provide.
+
+**The repair** (`converter/wavefix.cpp`, shipped as `meshemu\tools\wavefix.exe`) rewrites the declared wave
+width to the device's minimum and re-signs. The proxy runs it on the same "creation failed, rewrite, retry"
+path as `--lower16`, cached in `cache\wave64\<id>.dxil`.
+
+**Where the value lives, and the false start.** `WaveSize=32` is visible in the PSV0 (Pipeline State
+Validation) chunk, so the first attempt edited the two wave-range dwords there. The validator rejected it:
+
+```
+error: DXIL container mismatch for 'PSVRuntimeInfo' between 'PSV0' part:('... WaveSize=32 ...')
+       and DXIL module:('... MinimumExpectedWaveLaneCount: 0 MaximumExpectedWaveLaneCount: 4294967295 ...')
+```
+
+PSV0 is *derived* from the module. The value is really in the entry point's property list, as metadata
+tag 11:
+
+```
+!26 = !{i32 0, i64 8388608, i32 4, !27, i32 11, !28, i32 5, !29}
+!28 = !{i32 32}        <- tag 11 = wave size
+```
+
+So the tool disassembles to LLVM text, edits that one node, reassembles and signs. Reassembling
+regenerates PSV0 to match, which is why the container edit had to be abandoned rather than patched harder.
+
+**Why rewriting is safe here, and how the tool decides rather than assumes.** The wave width only affects
+results through wave, quad and derivative intrinsics. `wavefix` scans the IR for every such name and
+**refuses with exit code 3** if any appears, because for those shaders the width is part of the arithmetic.
+The game's affected shaders contain none (`InjectCompoundLightCS` uses `cbufferLoadLegacy`, `unary`,
+`binary`, `dot3/dot4`, `bufferLoad`, `sampleLevel`, `textureLoad`, `textureStore`, `threadId` and
+`createHandleFromBinding` -- no wave ops, no groupshared, no quad ops), so the rewrite is
+semantics-preserving for them. The refusal path exists so that a future shader which *is* wave-sensitive
+gets a log line instead of different pixels.
+
+**Measured A/B**, same shader, same root signature, one metadata field changed:
+
+| shader | `CreateComputePipelineState` |
+|---|---|
+| original, `WaveSize=32` | `0x80070057` refused |
+| rewritten, `WaveSize=64` | `0x00000000` created |
+
+**Both pipeline entry points are covered**, and that is not redundancy: the game creates its own pipelines
+through `ID3D12Device2::CreatePipelineState` (the stream API -- the log line says `(stream)`), so a repair
+attached only to `CreateComputePipelineState` never runs for the shaders that actually fail.
+
 ## ABI v10 (current, unreleased): oversized direct draws are split instead of clamped
 
 Same draw scheme as v9. Until v9 a draw with more groups than fit in scratch (`maxGroups`, from the 256 MB

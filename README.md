@@ -8,9 +8,11 @@ start on older GPUs. This patch is a drop-in `d3d12.dll` that sits next to the g
 support to the game and translates every mesh shader draw into compute and vertex shader work that older GPUs
 can run. The game's files are not modified.
 
-> **Status: v0.3.1 beta.** Tested on an NVIDIA TITAN V (Volta) and an NVIDIA Quadro P1000 (Pascal). Since
-> v0.2.0 the patch also works on GPUs without native 16-bit shader math, such as Pascal; older generations
-> should benefit too but are untested. Other GPUs that meet the requirements below should work in principle.
+> **Status: v0.3.1 beta.** Tested on an NVIDIA TITAN V (Volta), an NVIDIA Quadro P1000 (Pascal) and an AMD
+> RX Vega 56 (GCN 5, wave64-only). Since v0.2.0 the patch also works on GPUs without native 16-bit shader
+> math, such as Pascal; since the wave-size repair it also works on GCN-class AMD GPUs (Vega and earlier),
+> which cannot run the 32-wide waves some of the game's own shaders declare. Other GPUs that meet the
+> requirements below should work in principle.
 > Reports are welcome in the issues.
 
 ## Requirements
@@ -122,6 +124,12 @@ rendering. Tips:
   rewrites those reads as 32-bit reads; the GPU converts the stored values on load, so results are
   identical. When the GPU rejects one of the game's own pipelines for this reason, the patch rewrites the
   shader with `meshemu-conv --lower16` (precached in `meshemu\precache\lower16` on such GPUs) and retries.
+- **Wave width** (GPUs that can only run 64-wide waves, such as AMD GCN/Vega): some of the game's own
+  compute shaders declare `WaveSize=32`, which such a GPU refuses outright -- the game then dies while
+  loading with `pipeline creation failed 80070057` in `meshemu.log`. The patch rewrites the declared wave
+  width to the device's minimum with `wavefix` (cached in `meshemu\cache\wave64`) and retries. Only shaders
+  with no wave, quad or derivative intrinsic are rewritten, because only for those is the width free to
+  change; anything else is logged and left alone.
 - **Draw translation** (`proxy/proxy.cpp`): every `DispatchMesh` / `ExecuteIndirect(DISPATCH_MESH)` becomes
   "index compute pass, barrier, indexed draw" using the game's own indirect arguments, with the game's
   root arguments replayed for the compute pass. A `DispatchMesh` too large for the working buffer is drawn
