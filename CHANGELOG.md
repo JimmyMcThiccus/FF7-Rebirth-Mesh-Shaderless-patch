@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased: wave-size repair for GCN/older GPUs (AMD Vega and earlier)
+
+- **Fixes a crash on GPUs that can only run 64-wide waves.** Some of the game's own compute shaders
+  declare `WaveSize=32` in their DXIL metadata. GCN-class hardware (AMD Vega and earlier) reports
+  `WaveLaneCountMin = 64`, so the driver refuses those pipelines outright and the game dies while
+  loading, with `game pipeline creation failed 80070057 (stream): cs=...` in `meshemu.log`. The patch
+  now rewrites the declared wave width to the device's minimum and retries; fixed shaders are cached
+  in `cache\wave64\`, so each one is rewritten once.
+  - **Only wave-insensitive shaders are rewritten.** `tools\wavefix.exe` scans for every wave, quad
+    and derivative intrinsic and refuses any shader that uses one, because for those the wave width
+    changes the arithmetic rather than merely the launch shape. A refusal is logged and the pipeline
+    is left to fail as before.
+  - Measured on an AMD RX Vega 56 (GCN 5): the game's `InjectCompoundLightCS` is refused with
+    `Shader wants wave lane count of 32 but minimum wave lane count for device is 64`, and the same
+    shader with only that one metadata field changed is created successfully (`0x00000000`). The
+    rewrite is in the DXIL entry point's metadata (tag 11), not in the PSV0 container chunk, because
+    PSV0 is derived and an edit there fails validation with
+    `DXIL container mismatch for 'PSVRuntimeInfo'`.
+  - New tool `converter\wavefix.cpp` (`wavefix scan|fix`), shipped as `meshemu\tools\wavefix.exe`.
+    It shares the proxy's existing "pipeline refused, rewrite, retry" pattern used by `--lower16`.
+- **Reported on both pipeline entry points.** The repair is attached to `CreateComputePipelineState`
+  *and* to the stream-based `CreatePipelineState`, because the game creates its own pipelines through
+  the stream API -- a repair on the compute entry point alone never runs for them.
+
 ## v0.3.1-beta (2026-11-03): drag-and-drop install
 
 - **Install by dragging one folder:** the release zip now mirrors the game folder. Drag its `End` folder

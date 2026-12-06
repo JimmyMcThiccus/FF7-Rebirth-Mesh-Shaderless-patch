@@ -549,21 +549,14 @@ static bool HaveConvExe() {
     return GetFileAttributesW((g_dir + L"tools\\meshemu-conv.exe").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-// Runs the converter with output appended to convert.log: tools\meshemu-conv.exe <args>, or without it
-// `python -I tools\convert.py <args>` (same arguments). Returns the exit code (~0u if it could not run).
-static DWORD RunConvertTool(const std::wstring& args, DWORD priority) {
+// Runs `cmd` with its output appended to convert.log, from the tools directory, and waits for it.
+// Returns the exit code, or ~0u when the process could not be started.
+//
+// THIS WAS RunConvertTool's BODY, EXTRACTED RATHER THAN COPIED. The wave-size repair below needs the
+// same thing (a tool in tools\, output into convert.log, a timeout-bounded wait), and two copies of a
+// CreateProcess sequence is the kind of duplication where a fix lands in one of them.
+static DWORD RunToolAndWait(std::wstring cmd, DWORD priority, DWORD waitMs) {
     std::wstring tools = g_dir + L"tools\\";
-    std::wstring cmd;
-    if (HaveConvExe()) {
-        cmd = L"\"" + tools + L"meshemu-conv.exe\" " + args;
-    } else {
-        std::wstring script = tools + L"convert.py";
-        if (GetFileAttributesW(script.c_str()) == INVALID_FILE_ATTRIBUTES) {
-            LOG_N(1, "no tools\\meshemu-conv.exe or tools\\convert.py next to the proxy; automatic conversion disabled");
-            return ~0u;
-        }
-        cmd = L"python -I \"" + script + L"\" " + args;
-    }
     SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
     HANDLE logf = CreateFileW((g_dir + L"convert.log").c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                               OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -574,15 +567,31 @@ static DWORD RunConvertTool(const std::wstring& args, DWORD priority) {
     DWORD code = ~0u;
     if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | priority, nullptr, tools.c_str(),
                        &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, INFINITE);
+        if (WaitForSingleObject(pi.hProcess, waitMs) == WAIT_TIMEOUT) {
+            Log("tool timed out after %lu ms: %ls", waitMs, cmd.c_str());
+            TerminateProcess(pi.hProcess, ~0u);
+        }
         GetExitCodeProcess(pi.hProcess, &code);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     } else {
-        Log("could not start the converter (%lu): %ls", GetLastError(), cmd.c_str());
+        Log("could not start a tool (%lu): %ls", GetLastError(), cmd.c_str());
     }
     if (logf != INVALID_HANDLE_VALUE) CloseHandle(logf);
     return code;
+}
+
+// Runs the converter with output appended to convert.log: tools\meshemu-conv.exe <args>, or without it
+// `python -I tools\convert.py <args>` (same arguments). Returns the exit code (~0u if it could not run).
+static DWORD RunConvertTool(const std::wstring& args, DWORD priority) {
+    std::wstring tools = g_dir + L"tools\\";
+    if (HaveConvExe()) return RunToolAndWait(L"\"" + tools + L"meshemu-conv.exe\" " + args, priority, INFINITE);
+    std::wstring script = tools + L"convert.py";
+    if (GetFileAttributesW(script.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        LOG_N(1, "no tools\\meshemu-conv.exe or tools\\convert.py next to the proxy; automatic conversion disabled");
+        return ~0u;
+    }
+    return RunToolAndWait(L"python -I \"" + script + L"\" " + args, priority, INFINITE);
 }
 
 static void RunConverter() {
@@ -621,6 +630,46 @@ static bool Lower16(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
     bool ok = RunConvertTool(L"--lower16 \"" + src + L"\" \"" + dst + L"\"", NORMAL_PRIORITY_CLASS) == 0 &&
               ReadFileBytes(dst, out);
     Log("lowered native 16-bit shader %s: %s (%llu ms)", id.c_str(), ok ? "ok" : "FAILED, see convert.log",
+        (unsigned long long)(GetTickCount64() - t0));
+    return ok;
+}
+
+// --- Wave-size repair for the game's own shaders -------------------------------------------------
+// A shader whose DXIL entry point declares WaveSize=32 cannot be created on a wave64-only GPU: the
+// driver refuses it with
+//     "Shader wants wave lane count of 32 but minimum wave lane count for device is 64"
+// and a game that does not handle the failure dies. MEASURED on an AMD RX Vega 56 (GCN 5,
+// WaveLaneCountMin = 64), on the game's own `InjectCompoundLightCS`: the original shader is refused
+// with E_INVALIDARG, and the SAME shader with only that one metadata field changed to 64 is created
+// (0x00000000), same root signature, same everything else.
+//
+// IT IS ONLY SAFE WHEN THE SHADER IS WAVE-INSENSITIVE, and tools\wavefix.exe is what decides that:
+// it refuses any shader that uses a wave, quad or derivative intrinsic, because for those the wave
+// width is part of the arithmetic and changing it would change pixels instead of fixing a crash.
+// Fixed shaders are cached in cache\wave64\<id>.dxil, so each one is rewritten once per install.
+static std::mutex g_waveMu;
+
+static bool WaveFix(const D3D12_SHADER_BYTECODE& bc, std::vector<char>& out) {
+    std::lock_guard<std::mutex> lk(g_waveMu);
+    std::string id = ShaderId(bc);
+    std::wstring dst = g_dir + L"cache\\wave64\\" + Widen(id) + L".dxil";
+    if (ReadFileBytes(dst, out)) return true;
+    std::wstring exe = g_dir + L"tools\\wavefix.exe";
+    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        LOG_N(1, "no tools\\wavefix.exe next to the proxy; wave-size repair disabled");
+        return false;
+    }
+    CreateDirectoryW((g_dir + L"cache\\wave64").c_str(), nullptr);
+    CreateDirectoryW((g_dir + L"dump\\wave64").c_str(), nullptr);
+    std::wstring src = g_dir + L"dump\\wave64\\" + Widen(id) + L".dxil";
+    WriteFileBytes(src, bc.pShaderBytecode, bc.BytecodeLength);
+    ULONGLONG t0 = GetTickCount64();
+    // A 30 s bound, unlike the converter's INFINITE: this runs inside the game's pipeline creation,
+    // so a wedged tool must degrade to "no repair" rather than hang the frame forever.
+    DWORD code = RunToolAndWait(L"\"" + exe + L"\" fix \"" + src + L"\" \"" + dst + L"\"", NORMAL_PRIORITY_CLASS,
+                                30000);
+    bool ok = code == 0 && ReadFileBytes(dst, out);
+    Log("wave-size repair %s: %s (%llu ms)", id.c_str(), ok ? "ok" : "not applicable or failed, see convert.log",
         (unsigned long long)(GetTickCount64() - t0));
     return ok;
 }
@@ -811,6 +860,40 @@ static void ReportFailedStream(const StreamView& sv, HRESULT hr) {
     LOG_N(300, "game pipeline creation failed %08x (stream):%s", hr, line.c_str());
 }
 
+// Copies the stream with every stage whose declared wave width the device cannot run replaced by its
+// repaired version (kept alive in `keep`). Returns false when there was nothing to repair.
+//
+// THE GAME REACHES ITS PIPELINES THROUGH THIS PATH, not through CreateComputePipelineState: the call
+// that fails in the log is "game pipeline creation failed 80070057 (stream)", so a repair attached to
+// the compute-PSO entry point alone would never run for it.
+static bool WaveFixStream(const StreamView& sv, StreamBuilder& b, std::vector<std::vector<char>>& keep) {
+    bool any = false;
+    keep.reserve(16);
+    for (auto& it : sv.items) {
+        switch (it.type) {
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS:
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS: case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS: {
+            auto bc = &((const SubObj<D3D12_SHADER_BYTECODE>*)it.ptr)->inner;
+            if (bc->pShaderBytecode && bc->BytecodeLength) {
+                keep.emplace_back();
+                if (WaveFix(*bc, keep.back())) {
+                    b.add(it.type, D3D12_SHADER_BYTECODE{keep.back().data(), keep.back().size()});
+                    any = true;
+                    continue;
+                }
+                keep.pop_back();
+            }
+            b.raw(it.ptr, it.size);
+            continue;
+        }
+        default:
+            b.raw(it.ptr, it.size);
+        }
+    }
+    return any;
+}
+
 // Copies the stream with every shader that needs native 16-bit ops replaced by its lowered version (kept alive
 // in `keep`). Returns false if there was nothing to lower.
 static bool LowerStream16(const StreamView& sv, StreamBuilder& b, std::vector<std::vector<char>>& keep) {
@@ -882,6 +965,15 @@ static HRESULT STDMETHODCALLTYPE Hk_CreateComputePipelineState(ID3D12Device* sel
             LOG_N(300, "compute pipeline retried with a 16-bit-lowered shader -> %08x", hr);
             if (SUCCEEDED(hr)) return hr;
         }
+        // AFTER the 16-bit retry, because the two repair different things and a shader may need both.
+        std::vector<char> wf;
+        if (d->CS.pShaderBytecode && d->CS.BytecodeLength && WaveFix(d->CS, wf)) {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC nd = *d;
+            nd.CS = {wf.data(), wf.size()};
+            hr = orig(self, &nd, riid, out);
+            LOG_N(300, "compute pipeline retried with a wave-size-repaired shader -> %08x", hr);
+            if (SUCCEEDED(hr)) return hr;
+        }
         std::string line;
         ReportFailedShader(line, "cs", &d->CS);
         LOG_N(300, "compute pipeline creation failed %08x:%s", hr, line.c_str());
@@ -908,6 +1000,14 @@ static HRESULT STDMETHODCALLTYPE Hk_CreatePipelineState(ID3D12Device2* self, con
                 HRESULT hr2 = orig(self, &nd, riid, out);
                 LOG_N(300, "game pipeline retried with 16-bit-lowered shaders -> %08x", hr2);
                 if (SUCCEEDED(hr2)) return hr2;
+            }
+            StreamBuilder wb;
+            std::vector<std::vector<char>> wkeep;
+            if (WaveFixStream(sv, wb, wkeep)) {
+                auto nd = wb.desc();
+                HRESULT hr3 = orig(self, &nd, riid, out);
+                LOG_N(300, "game pipeline retried with wave-size-repaired shaders -> %08x", hr3);
+                if (SUCCEEDED(hr3)) return hr3;
             }
             ReportFailedStream(sv, hr);
         }
